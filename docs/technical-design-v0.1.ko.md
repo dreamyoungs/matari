@@ -65,7 +65,7 @@ Dock과 앱 전환기에서는 숨기며 `LSUIElement = true`를 사용한다.
 
 - token contribution 계산
 - quota epoch 및 high-water 계산
-- 오늘/이번 주 집계
+- 오늘/최근 7일 집계
 - 표시할 canonical limit group 선택
 - UX 상태 생성
 
@@ -320,7 +320,7 @@ v0.1에서는 서로 다른 limit group을 동시에 한 메뉴바에 혼합하�
 - 로케일: `ko_KR`
 - 시간대: `Asia/Seoul`
 - 오늘: 현지 시각 00:00부터 다음 자정 전
-- 이번 주: 월요일 00:00부터 다음 월요일 전
+- 최근 7일: 현재 시각에서 과거 168시간부터 현재까지 (주간 quota 초기화와 별개)
 
 TokenContribution은 `occurredAt`을 기준으로 합산한다. UTC 원본 timestamp를 Date로 저장하고 query 경계를 UTC instant로 변환한다.
 
@@ -568,7 +568,7 @@ enum UsageDataState: Sendable, Equatable {
 
 ## 22. API 환산액 (2026-09-30)
 
-오늘·이번 주 토큰 옆에 `11M (≈ $35.00)` 형태로 API Standard 환산액을 표시한다.
+오늘·최근 7일 토큰 옆에 `11M (≈ $35.00)` 형태로 API Standard 환산액을 표시한다.
 현재 단가로 작업 규모를 비교하기 위한 추정액이지 과거 청구액 복원, 구독 잔여량 또는
 추가 크레딧 비용 예측이 아니다. 이 Mac의 로컬 텍스트 토큰 기록만 대상으로 한다.
 

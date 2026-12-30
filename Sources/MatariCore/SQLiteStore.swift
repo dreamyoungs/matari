@@ -113,6 +113,97 @@ public actor SQLiteStore {
         }
     }
 
+    func persistAntigravity(_ records: [AntigravityTokenRecord], conversationID: String) throws {
+        guard !records.isEmpty else { return }
+        let statement = try prepare("""
+            INSERT INTO antigravity_token_steps (
+                conversation_id, step_index, created_at, occurred_at,
+                input_tokens, cached_input_tokens, output_tokens
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(conversation_id, step_index, created_at) DO NOTHING
+            """)
+        defer { sqlite3_finalize(statement) }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            bindText(conversationID, at: 1, to: statement)
+            for record in records {
+                sqlite3_bind_int64(statement, 2, record.stepIndex)
+                bindText(record.timestamp, at: 3, to: statement)
+                sqlite3_bind_double(statement, 4, record.occurredAt.timeIntervalSince1970)
+                sqlite3_bind_int64(statement, 5, record.inputTokens)
+                sqlite3_bind_int64(statement, 6, record.cachedInputTokens)
+                sqlite3_bind_int64(statement, 7, record.outputTokens)
+                guard sqlite3_step(statement) == SQLITE_DONE else { throw stepError() }
+                sqlite3_reset(statement)
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    func antigravityUsage(in period: UsagePeriodBoundaries) throws -> AntigravityUsageSummary? {
+        let statement = try prepare("""
+            SELECT
+                COALESCE(SUM(CASE WHEN occurred_at >= ?
+                    THEN input_tokens + cached_input_tokens + output_tokens ELSE 0 END), 0),
+                COALESCE(SUM(input_tokens + cached_input_tokens + output_tokens), 0),
+                EXISTS(SELECT 1 FROM antigravity_token_steps)
+            FROM antigravity_token_steps
+            WHERE occurred_at >= ? AND occurred_at < ?
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, period.todayStart.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 2, period.weekStart.timeIntervalSince1970)
+        sqlite3_bind_double(statement, 3, period.end.timeIntervalSince1970)
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw stepError() }
+        guard sqlite3_column_int(statement, 2) != 0 else { return nil }
+        return AntigravityUsageSummary(
+            todayTokens: sqlite3_column_int64(statement, 0),
+            weekTokens: sqlite3_column_int64(statement, 1)
+        )
+    }
+
+    func persistAntigravityQuota(_ quota: AntigravityQuota) throws {
+        let statement = try prepare("""
+            INSERT OR IGNORE INTO antigravity_quota_history (observed_at, snapshot) VALUES (?, ?)
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, quota.observedAt.timeIntervalSince1970)
+        bindText(String(decoding: try JSONEncoder().encode(quota), as: UTF8.self), at: 2, to: statement)
+        guard sqlite3_step(statement) == SQLITE_DONE else { throw stepError() }
+    }
+
+    func antigravityQuotaHistory(now: Date) throws -> [AntigravityQuota] {
+        let start = now.addingTimeInterval(-48 * 3600).timeIntervalSince1970
+        let prune = try prepare("DELETE FROM antigravity_quota_history WHERE observed_at < ?")
+        defer { sqlite3_finalize(prune) }
+        sqlite3_bind_double(prune, 1, start)
+        guard sqlite3_step(prune) == SQLITE_DONE else { throw stepError() }
+
+        let statement = try prepare("""
+            SELECT snapshot FROM antigravity_quota_history WHERE observed_at >= ? AND observed_at <= ?
+            ORDER BY observed_at
+            """)
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_double(statement, 1, start)
+        sqlite3_bind_double(statement, 2, now.timeIntervalSince1970)
+        let decoder = JSONDecoder()
+        var history: [AntigravityQuota] = []
+        while true {
+            switch sqlite3_step(statement) {
+            case SQLITE_ROW:
+                if let snapshot = columnText(statement, at: 0),
+                   let quota = try? decoder.decode(AntigravityQuota.self, from: Data(snapshot.utf8)) {
+                    history.append(quota)
+                }
+            case SQLITE_DONE: return history
+            default: throw stepError()
+            }
+        }
+    }
+
     public func tokenTotal(from start: Date, to end: Date) throws -> Int64 {
         let statement = try prepare(
             "SELECT COALESCE(SUM(total_tokens), 0) FROM token_contributions WHERE occurred_at >= ? AND occurred_at < ?"
@@ -473,6 +564,36 @@ public actor SQLiteStore {
                 try? execute(on: database, sql: "ROLLBACK")
                 throw error
             }
+        }
+        if version < 3 {
+            try execute(on: database, sql: """
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS antigravity_token_steps (
+                    conversation_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    occurred_at REAL NOT NULL,
+                    input_tokens INTEGER NOT NULL,
+                    cached_input_tokens INTEGER NOT NULL,
+                    output_tokens INTEGER NOT NULL,
+                    PRIMARY KEY(conversation_id, step_index, created_at)
+                );
+                CREATE INDEX IF NOT EXISTS antigravity_token_steps_occurred_at
+                    ON antigravity_token_steps(occurred_at);
+                PRAGMA user_version = 3;
+                COMMIT;
+                """)
+        }
+        if version < 4 {
+            try execute(on: database, sql: """
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS antigravity_quota_history (
+                    observed_at REAL PRIMARY KEY NOT NULL,
+                    snapshot TEXT NOT NULL
+                );
+                PRAGMA user_version = 4;
+                COMMIT;
+                """)
         }
     }
 }

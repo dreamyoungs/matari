@@ -364,7 +364,23 @@ public struct QuotaHistory: Sendable, Equatable {
     public let windowMinutes: Int
     public let points: [Point]
 
-    public init(observations: [QuotaObservation], limitID: String, windowMinutes: Int, now: Date) {
+    public func point(near date: Date, tolerance: TimeInterval) -> Point? {
+        let index = points.firstIndex { $0.date >= date } ?? points.endIndex
+        let before = points[..<index].last
+        let after = points[index...].first
+        if let before, let after, before.segment == after.segment {
+            return date.timeIntervalSince(before.date) <= after.date.timeIntervalSince(date) ? before : after
+        }
+        // Allow the pointer to hit isolated dots and the ends of disconnected lines.
+        let closest = [before, after].compactMap { $0 }.min {
+            abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date))
+        }
+        guard let closest, abs(closest.date.timeIntervalSince(date)) <= tolerance else { return nil }
+        return closest
+    }
+
+    public init(observations: [QuotaObservation], limitID: String, windowMinutes: Int, now: Date,
+                preserveRecoveries: Bool = false) {
         let start = now.addingTimeInterval(-48 * 3600)
         self.start = start
         end = now
@@ -399,7 +415,8 @@ public struct QuotaHistory: Sendable, Equatable {
                 segment += 1
             }
             highWater = max(highWater, sample.usedPercent)
-            let point = Point(date: sample.observedAt, remaining: 100 - highWater, segment: segment)
+            let point = Point(date: sample.observedAt,
+                remaining: 100 - (preserveRecoveries ? sample.usedPercent : highWater), segment: segment)
             // Keep first and last observations in each half-hour bin, never bridge segments.
             if output.count >= 2,
                output[output.count - 2].segment == segment,

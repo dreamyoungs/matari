@@ -2,6 +2,7 @@ import Foundation
 
 public struct UsagePeriodBoundaries: Sendable, Equatable {
     public let todayStart: Date
+    // Rolling seven-day start; independent of the quota reset window.
     public let weekStart: Date
     public let end: Date
 
@@ -15,12 +16,8 @@ public struct UsagePeriodBoundaries: Sendable, Equatable {
         var calendar = Calendar(identifier: .gregorian)
         calendar.locale = Locale(identifier: "ko_KR")
         calendar.timeZone = TimeZone(identifier: "Asia/Seoul")!
-        calendar.firstWeekday = 2
-        calendar.minimumDaysInFirstWeek = 1
         let today = calendar.startOfDay(for: now)
-        let weekday = calendar.component(.weekday, from: today)
-        let daysSinceMonday = (weekday + 5) % 7
-        let week = calendar.date(byAdding: .day, value: -daysSinceMonday, to: today)!
+        let week = now.addingTimeInterval(-7 * 24 * 60 * 60)
         return UsagePeriodBoundaries(todayStart: today, weekStart: week, end: now.addingTimeInterval(0.001))
     }
 }

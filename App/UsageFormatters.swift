@@ -53,24 +53,15 @@ enum UsageFormatters {
             .replacingOccurrences(of: #"(\.\d)0([KMB])$"#, with: "$1$2", options: .regularExpression)
     }
 
-    static func absoluteReset(_ date: Date) -> String {
+    static func absoluteReset(_ date: Date, now: Date = Date()) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ko_KR")
         formatter.timeZone = TimeZone(identifier: "Asia/Seoul")
-        let year = Calendar(identifier: .gregorian).component(.year, from: date)
-        let currentYear = Calendar(identifier: .gregorian).component(.year, from: Date())
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = formatter.timeZone
+        let year = calendar.component(.year, from: date)
+        let currentYear = calendar.component(.year, from: now)
         formatter.dateFormat = year == currentYear ? "M월 d일(E) HH:mm" : "yyyy년 M월 d일(E) HH:mm"
         return formatter.string(from: date)
     }
-
-    static func remainingTime(until date: Date, now: Date = Date()) -> String {
-        let seconds = max(0, Int(date.timeIntervalSince(now)))
-        let days = seconds / 86_400
-        let hours = (seconds % 86_400) / 3_600
-        let minutes = (seconds % 3_600) / 60
-        if days > 0 { return "\(days)일 \(hours)시간" }
-        if hours > 0 { return "\(hours)시간 \(minutes)분" }
-        return "\(minutes)분"
-    }
-
 }

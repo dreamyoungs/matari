@@ -20,6 +20,12 @@ final class UsageViewModel: ObservableObject {
     @Published private(set) var isPollingQuota = false
     @Published private(set) var quotaPollingMessage: String?
     @Published private(set) var accountCredits: AccountCreditStatus?
+    @Published private(set) var antigravityUsage: AntigravityUsageSummary?
+    @Published private(set) var antigravityReadError = false
+    @Published private(set) var antigravityQuota: AntigravityQuota?
+    @Published private(set) var antigravityQuotaMessage: String?
+    @Published private(set) var antigravityHistories: [String: QuotaHistory] = [:]
+    @Published private(set) var systemMetrics: SystemMetrics?
     @Published var showsSettings = false
     @Published var selectedHistoryWindow: Int?
     @Published var loginAtLaunch = false
@@ -27,6 +33,7 @@ final class UsageViewModel: ObservableObject {
 
     private var store: SQLiteStore?
     private var coordinator: TelemetryCoordinator?
+    private var antigravityReader: AntigravityUsageReader?
     private var snapshotBuilder: UsageSnapshotBuilder?
     private var minuteTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
@@ -35,11 +42,16 @@ final class UsageViewModel: ObservableObject {
     private var watchedPaths: [String] = []
     private var scanRequested = false
     private var quotaTask: Task<Void, Never>?
+    private var antigravityQuotaTask: Task<Void, Never>?
+    private var lastAntigravityQuotaAttempt: Date?
     private var wakeTask: Task<Void, Never>?
     private var quotaSchedule = QuotaPollSchedule()
     private var quotaGeneration = UUID()
 
     init() {
+        if let cached = UserDefaults.standard.data(forKey: SettingsKey.antigravityQuota) {
+            antigravityQuota = try? JSONDecoder().decode(AntigravityQuota.self, from: cached)
+        }
         loginAtLaunch = SMAppService.mainApp.status == .enabled
         Task { await prepareAndScan() }
         minuteTask = Task { [weak self] in
@@ -48,12 +60,14 @@ final class UsageViewModel: ObservableObject {
                 guard !Task.isCancelled, let self else { return }
                 self.scan()
                 self.pollQuota()
+                self.pollAntigravityQuota()
             }
         }
         wakeTask = Task { [weak self] in
             for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification).map({ _ in true }) {
                 guard !Task.isCancelled else { return }
                 self?.pollQuota(force: true)
+                self?.pollAntigravityQuota(force: true)
                 self?.scan()
             }
         }
@@ -65,17 +79,33 @@ final class UsageViewModel: ObservableObject {
         watcherDebounceTask?.cancel()
         directoryWatcher?.stop()
         quotaTask?.cancel()
+        antigravityQuotaTask?.cancel()
         wakeTask?.cancel()
     }
 
     func panelOpened() {
         scan()
         pollQuota()
+        pollAntigravityQuota(force: true)
+    }
+
+    func monitorSystem() async {
+        let reader = SystemMetricsReader()
+        systemMetrics = nil
+        while !Task.isCancelled {
+            let metrics = await reader.sample()
+            guard !Task.isCancelled else { return }
+            systemMetrics = metrics
+            do {
+                try await Task.sleep(for: .seconds(3))
+            } catch { return }
+        }
     }
 
     func retry() {
         scan()
         pollQuota(force: true)
+        pollAntigravityQuota(force: true)
     }
 
     func chooseDataFolder() {
@@ -116,6 +146,7 @@ final class UsageViewModel: ObservableObject {
 
     func quit() {
         quotaTask?.cancel()
+        antigravityQuotaTask?.cancel()
         NSApplication.shared.terminate(nil)
     }
 
@@ -130,15 +161,59 @@ final class UsageViewModel: ObservableObject {
             let store = try SQLiteStore(url: support.appendingPathComponent("matari.sqlite"))
             self.store = store
             coordinator = TelemetryCoordinator(store: store)
+            antigravityReader = AntigravityUsageReader(store: store)
             snapshotBuilder = UsageSnapshotBuilder(store: store)
             isScanning = false
             scan()
             pollQuota()
+            if let cached = antigravityQuota, cached.observedAt >= Date().addingTimeInterval(-48 * 3600) {
+                try? await store.persistAntigravityQuota(cached)
+            }
+            await reloadAntigravityHistory()
+            pollAntigravityQuota()
         } catch {
             isScanning = false
+            antigravityReadError = true
             diagnosticMessage = error.localizedDescription
             snapshot = emptySnapshot(state: .readError(recoverable: false))
         }
+    }
+
+    private func pollAntigravityQuota(force: Bool = false) {
+        guard antigravityQuotaTask == nil else { return }
+        let now = Date()
+        if !force, let lastAntigravityQuotaAttempt, now.timeIntervalSince(lastAntigravityQuotaAttempt) < 5 * 60 {
+            return
+        }
+        lastAntigravityQuotaAttempt = now
+        antigravityQuotaTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.antigravityQuotaTask = nil }
+            do {
+                let quota = try await AntigravityQuotaClient().fetch()
+                try Task.checkCancellation()
+                self.antigravityQuota = quota
+                self.antigravityQuotaMessage = nil
+                if let data = try? JSONEncoder().encode(quota) {
+                    UserDefaults.standard.set(data, forKey: SettingsKey.antigravityQuota)
+                }
+                try? await self.store?.persistAntigravityQuota(quota)
+            } catch is CancellationError {
+                return
+            } catch AntigravityQuotaError.cliNotInstalled {
+                self.antigravityQuotaMessage = "잔여율을 보려면 Antigravity CLI(agy)를 설치하고 로그인하세요."
+            } catch {
+                self.antigravityQuotaMessage = "Antigravity 잔여율을 갱신하지 못했습니다. agy 로그인과 네트워크를 확인하세요."
+            }
+            await self.reloadAntigravityHistory()
+        }
+    }
+
+    private func reloadAntigravityHistory() async {
+        let now = Date()
+        guard let quota = antigravityQuota,
+              let history = try? await store?.antigravityQuotaHistory(now: now) else { return }
+        antigravityHistories = quota.histories(from: history, now: now)
     }
 
     private func scan() {
@@ -167,17 +242,14 @@ final class UsageViewModel: ObservableObject {
             }
             let status = CodexPathResolver().resolve(customPath: customPath)
             guard !Task.isCancelled else { return }
+            async let antigravityRefresh: Void = self.refreshAntigravity()
             switch status {
             case .missing:
                 self.stopWatching()
                 await self.displayWithoutLocalSessions(state: .noSessionDirectory)
-                self.isScanning = false
-                self.scanTask = nil
             case .inaccessible:
                 self.stopWatching()
                 await self.displayWithoutLocalSessions(state: .inaccessiblePath)
-                self.isScanning = false
-                self.scanTask = nil
             case let .available(paths):
                 self.startWatching(paths)
                 let summary = await coordinator.scan(paths: paths)
@@ -201,9 +273,22 @@ final class UsageViewModel: ObservableObject {
                     self.diagnosticMessage = error.localizedDescription
                     self.snapshot = self.emptySnapshot(state: .readError(recoverable: true))
                 }
-                self.isScanning = false
-                self.scanTask = nil
             }
+            await antigravityRefresh
+        }
+    }
+
+    private func refreshAntigravity() async {
+        guard let antigravityReader else { return }
+        do {
+            let usage = try await antigravityReader.refresh()
+            guard !Task.isCancelled else { return }
+            antigravityUsage = usage.summary
+            antigravityReadError = usage.hasReadErrors
+        } catch is CancellationError {
+            return
+        } catch {
+            antigravityReadError = true
         }
     }
 
@@ -320,4 +405,5 @@ final class UsageViewModel: ObservableObject {
 
 private enum SettingsKey {
     static let customCodexPath = "customCodexPath"
+    static let antigravityQuota = "antigravityQuota"
 }

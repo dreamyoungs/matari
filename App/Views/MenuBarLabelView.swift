@@ -2,68 +2,78 @@ import SwiftUI
 
 struct MenuBarLabelView: View {
     let snapshot: UsageSnapshot
+    let antigravityQuota: AntigravityQuota?
     let isLoading: Bool
+    let now: Date
 
-    var body: some View {
-        HStack(spacing: 5) {
-            MatariFlowerSymbol()
-                .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
-                .frame(width: 16, height: 16)
-                .accessibilityHidden(true)
-            Text("Codex \(labelText)")
-                .monospacedDigit()
+    private var codexText: String {
+        switch UsagePresentation.make(snapshot: snapshot, isLoading: isLoading, now: now).menuBarIndicator {
+        case .loading: return "…"
+        case let .percentages(values): return percentText(values.min())
+        case .unavailable: return "–"
+        case .error: return "!"
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
-        .help("MATARI · Codex 사용 한도 잔여량")
     }
 
-    private var currentBuckets: [UsageBucket] {
-        snapshot.buckets.filter { $0.status == .current && $0.remainingPercent != nil }
+    private var geminiText: String {
+        percentText(antigravityQuota?.menuBarPercent(bucketPrefix: "gemini-", now: now))
     }
 
-    private var labelText: String {
-        switch UsagePresentation.make(snapshot: snapshot, isLoading: isLoading).menuBarIndicator {
-        case .loading:
-            return "…"
-        case let .percentages(values):
-            return values.map { "\($0)%" }.joined(separator: " · ")
-        case .unavailable:
-            return "–"
-        case .error:
-            return "!"
-        }
+    private var etcText: String {
+        percentText(antigravityQuota?.menuBarPercent(bucketPrefix: "3p-", now: now))
     }
 
     private var accessibilityText: String {
-        let values = currentBuckets.map {
-            "\(UsageFormatters.bucketTitle(minutes: $0.epoch.key.windowMinutes)) \($0.remainingPercent ?? 0)퍼센트 남음"
-        }
-        return values.isEmpty ? "MATARI, 사용 한도 데이터 없음" : "MATARI, " + values.joined(separator: ", ")
+        "MATARI · Codex \(codexText) · Antigravity Gemini \(geminiText) · Antigravity Claude와 GPT \(etcText)"
     }
-}
 
-struct MatariFlowerSymbol: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let centerX = rect.midX
-        let bottom = rect.maxY - 1
-        let branchY = rect.minY + rect.height * 0.55
-        path.move(to: CGPoint(x: centerX, y: bottom))
-        path.addLine(to: CGPoint(x: centerX, y: rect.minY + 3))
-        path.move(to: CGPoint(x: centerX, y: branchY))
-        path.addLine(to: CGPoint(x: rect.minX + 3, y: rect.minY + 5))
-        path.move(to: CGPoint(x: centerX, y: branchY + 1))
-        path.addLine(to: CGPoint(x: rect.maxX - 3, y: rect.minY + 6))
-        for point in [
-            CGPoint(x: centerX, y: rect.minY + 2),
-            CGPoint(x: rect.minX + 3, y: rect.minY + 4),
-            CGPoint(x: rect.maxX - 3, y: rect.minY + 5),
-            CGPoint(x: rect.minX + 5, y: rect.minY + 8),
-            CGPoint(x: rect.maxX - 5, y: rect.minY + 9)
-        ] {
-            path.addEllipse(in: CGRect(x: point.x - 1.4, y: point.y - 1.4, width: 2.8, height: 2.8))
+    var body: some View {
+        if let rendered {
+            Image(nsImage: rendered)
+                .accessibilityLabel(accessibilityText)
+                .help(accessibilityText)
+        } else {
+            Text("\(codexText) / \(geminiText) / ETC \(etcText)")
+                .accessibilityLabel(accessibilityText)
         }
-        return path
+    }
+
+    // Present the complete label as one image in the native menu bar status item.
+    private var rendered: NSImage? {
+        let renderer = ImageRenderer(content:
+            HStack(spacing: 5) {
+                segment("CodexMenuIcon", codexText)
+                Text("/")
+                segment("AntigravityMenuIcon", geminiText)
+                Text("/")
+                segment("AntigravityMenuIcon", "ETC \(etcText)")
+            }
+            .font(.system(size: 13))
+            .monospacedDigit()
+            .foregroundStyle(.black)
+            .padding(.horizontal, 1)
+            .frame(height: 16)
+            .fixedSize()
+        )
+        renderer.scale = 2
+        let image = renderer.nsImage
+        image?.isTemplate = true
+        image?.accessibilityDescription = accessibilityText
+        return image
+    }
+
+    private func segment(_ asset: String, _ value: String) -> some View {
+        HStack(spacing: 3) {
+            Image(asset)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 16, height: 16)
+            Text(value)
+        }
+    }
+
+    private func percentText(_ value: Int?) -> String {
+        value.map { "\($0)%" } ?? "–"
     }
 }

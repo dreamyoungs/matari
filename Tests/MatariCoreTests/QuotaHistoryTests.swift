@@ -39,6 +39,15 @@ struct QuotaHistoryTests {
         QuotaHistory(observations: samples, limitID: "codex", windowMinutes: 10080, now: now)
     }
 
+    @Test func hoverSelectsPlottedValuesWithoutBridgingGaps() {
+        let result = history([sample(5, 10), sample(2, 40), sample(1, 60)])
+        #expect(result.point(near: now.addingTimeInterval(-4_000), tolerance: 60)?.remaining == 40)
+        #expect(result.point(near: now.addingTimeInterval(-18_020), tolerance: 60)?.remaining == 90)
+        #expect(result.point(near: now.addingTimeInterval(-12_600), tolerance: 60) == nil)
+        #expect(result.point(near: now, tolerance: 60) == nil)
+        #expect(history([]).point(near: now, tolerance: 60) == nil)
+    }
+
     @Test func fixed48HoursExcludesOutsideRangeAndFutureWithoutPadding() {
         let result = history([sample(49, 10), sample(48, 20), sample(1, 70), sample(-1, 90)])
         #expect(result.start == now.addingTimeInterval(-172800))

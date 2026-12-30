@@ -2,8 +2,17 @@ import SwiftUI
 import Charts
 
 struct UsagePanelView: View {
+    static let preferredWidth: CGFloat = 1020
+
     @ObservedObject var viewModel: UsageViewModel
+    @State private var systemPanelVisible = false
+    @State private var selectedAntigravityGroup: String?
+    @State private var selectedAntigravityWindow: Int?
+    @State private var availableSize = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1020, height: 700)
+
     var isPinned = false
+    @AppStorage("alwaysOnTop") private var alwaysOnTop = false
+    var setAlwaysOnTop: (Bool) -> Void = { _ in }
     var togglePin: () -> Void = {}
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorScheme) private var colorScheme
@@ -12,12 +21,16 @@ struct UsagePanelView: View {
     var body: some View {
         Group {
             if viewModel.showsSettings {
-                SettingsView(viewModel: viewModel, isPinned: isPinned)
+                ScrollView {
+                    SettingsView(viewModel: viewModel, isPinned: isPinned)
+                }
             } else {
                 usageContent
             }
         }
-        .frame(width: 336)
+        .frame(width: max(1, min(Self.preferredWidth, availableSize.width - 16)),
+               height: max(1, min(640, availableSize.height - 32)))
+        .background(PanelScreenObserver { availableSize = $0.size })
         .background {
             if reduceTransparency || contrast == .increased {
                 Color(nsColor: .windowBackgroundColor)
@@ -30,18 +43,48 @@ struct UsagePanelView: View {
                 }
             }
         }
-        .onAppear { viewModel.panelOpened() }
+        .onAppear {
+            setAlwaysOnTop(alwaysOnTop)
+            viewModel.panelOpened()
+        }
+        .onChange(of: alwaysOnTop, perform: setAlwaysOnTop)
     }
 
     private var usageContent: some View {
         VStack(spacing: 0) {
             header
             Divider()
+            HStack(alignment: .top, spacing: 0) {
+                ScrollView { codexContent }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                ScrollView { antigravityContent }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+                ScrollView { systemContent }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Divider()
+            footer
+        }
+    }
+
+    private var codexContent: some View {
+        VStack(spacing: 0) {
+            Text("Codex")
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
             mainContent
-            if let credits = viewModel.accountCredits,
-               credits.balance != nil || credits.availableResetCount != nil {
+            if let balance = viewModel.accountCredits?.balance {
                 Divider().padding(.horizontal, 16)
-                AccountCreditsView(credits: credits)
+                AccountCreditsView(balance: balance)
+            }
+            if let count = viewModel.accountCredits?.availableResetCount {
+                Divider().padding(.horizontal, 16)
+                ResetCreditsView(count: count, expiry: viewModel.accountCredits?.nearestResetExpiry,
+                                 now: viewModel.currentTime)
             }
             if let message = viewModel.quotaPollingMessage {
                 Text(message)
@@ -50,16 +93,187 @@ struct UsagePanelView: View {
                     .padding(.horizontal, 16)
                     .padding(.bottom, 10)
             }
-            Divider()
-            footer
         }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var antigravityContent: some View {
+        let quota = viewModel.antigravityQuota
+        let group = quota?.groups.first(where: { $0.id == selectedAntigravityGroup }) ?? quota?.groups.first
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("Antigravity")
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize()
+                if let quota, let group {
+                    if quota.groups.count == 1 {
+                        Text(antigravityGroupLabel(group))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if quota.groups.count == 2 {
+                        ViewThatFits(in: .horizontal) {
+                            antigravityGroupPicker(quota.groups, selected: group)
+                                .pickerStyle(.segmented)
+                                .fixedSize()
+                            antigravityGroupPicker(quota.groups, selected: group)
+                                .pickerStyle(.menu)
+                        }
+                    } else {
+                        antigravityGroupPicker(quota.groups, selected: group)
+                            .pickerStyle(.menu)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            antigravityQuotaContent(quota, group: group)
+            Divider().padding(.horizontal, 16)
+            antigravityTokens
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func antigravityGroupPicker(_ groups: [AntigravityQuota.Group],
+                                       selected: AntigravityQuota.Group) -> some View {
+        Picker("Antigravity 모델 그룹", selection: Binding(
+            get: { selected.id },
+            set: { selectedAntigravityGroup = $0 }
+        )) {
+            ForEach(groups) { group in
+                Text(antigravityGroupLabel(group)).tag(group.id)
+            }
+        }
+        .controlSize(.small)
+        .labelsHidden()
+        .accessibilityLabel("Antigravity 모델 그룹")
+    }
+
+    private func antigravityGroupLabel(_ group: AntigravityQuota.Group) -> String {
+        switch group.displayName {
+        case "Gemini Models": "Gemini"
+        case "Claude and GPT models": "Claude·GPT"
+        default: group.displayName
+        }
+    }
+
+    @ViewBuilder
+    private func antigravityQuotaContent(_ quota: AntigravityQuota?, group: AntigravityQuota.Group?) -> some View {
+        if let quota, let group {
+            ForEach(group.buckets) { bucket in
+                QuotaBucketView(windowMinutes: bucket.minutes,
+                    remaining: bucket.resetsAt > viewModel.currentTime ? bucket.remainingPercent : nil,
+                    resetsAt: bucket.resetsAt, now: viewModel.currentTime)
+            }
+            let chartBucket = group.buckets.first { $0.minutes == selectedAntigravityWindow }
+                ?? group.buckets.last
+            if let chartBucket {
+                Divider().padding(.horizontal, 16)
+                if group.buckets.count > 1 {
+                    Picker("Antigravity 그래프 제한", selection: Binding(
+                        get: { chartBucket.minutes },
+                        set: { selectedAntigravityWindow = $0 }
+                    )) {
+                        ForEach(group.buckets) { bucket in
+                            Text(UsageFormatters.bucketTitle(minutes: bucket.minutes)
+                                .replacingOccurrences(of: " 제한", with: ""))
+                                .tag(bucket.minutes)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .accessibilityLabel("Antigravity 그래프 제한")
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                }
+                QuotaHistoryView(history: viewModel.antigravityHistories[chartBucket.id]
+                    ?? QuotaHistory(observations: [], limitID: chartBucket.id,
+                        windowMinutes: chartBucket.minutes, now: viewModel.currentTime))
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("마지막 확인 · \(UsageFormatters.absoluteReset(quota.observedAt))\(quota.source == .agy ? " · agy" : "")")
+                if let message = viewModel.antigravityQuotaMessage { Text(message) }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        } else {
+            Text(viewModel.antigravityQuotaMessage ?? "계정 잔여율 확인 중…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
+        }
+    }
+
+    private var antigravityTokens: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("토큰 사용량").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("이 Mac에서 관측").font(.caption2).foregroundStyle(.secondary)
+            }
+            if let usage = viewModel.antigravityUsage {
+                VStack(spacing: 8) {
+                    antigravityTokenRow("오늘", tokens: usage.todayTokens)
+                    antigravityTokenRow("최근 7일", tokens: usage.weekTokens)
+                }
+                Text("캐시 읽기 토큰 포함").font(.caption2).foregroundStyle(.secondary)
+            } else if !viewModel.antigravityReadError {
+                Text(viewModel.isScanning ? "Antigravity 사용 기록 읽는 중…" : "아직 기록된 토큰 사용량이 없습니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if viewModel.antigravityReadError {
+                Text("일부 Antigravity 사용 기록을 읽을 수 없습니다.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private func antigravityTokenRow(_ label: String, tokens: Int64) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.secondary)
+            Spacer()
+            Text(UsageFormatters.tokenCount(tokens)).monospacedDigit()
+        }
+        .font(.caption)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var systemContent: some View {
+        SystemMetricsView(metrics: viewModel.systemMetrics)
+            .frame(maxWidth: .infinity)
+            .background(SystemMetricsVisibilityObserver { systemPanelVisible = $0 })
+            .task(id: systemPanelVisible) {
+                guard systemPanelVisible else { return }
+                await viewModel.monitorSystem()
+            }
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text("Codex 사용량")
+            Text("MATARI")
                 .font(.headline)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if isPinned {
+                Button {
+                    alwaysOnTop.toggle()
+                } label: {
+                    Image(systemName: alwaysOnTop ? "pin.fill" : "pin")
+                        .foregroundStyle(alwaysOnTop ? Color.accentColor : Color.primary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(alwaysOnTop ? "항상 위 해제" : "항상 위에 표시")
+                .accessibilityLabel("항상 위에 표시")
+                .accessibilityValue(alwaysOnTop ? "켬" : "끔")
+            }
             Button(action: togglePin) {
                 Text("⚓︎")
                     .font(.system(size: 17, weight: isPinned ? .bold : .regular))
@@ -68,8 +282,8 @@ struct UsagePanelView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(isPinned ? "메뉴바로 돌아가기" : "독립창으로 항상 보기 · 헤더를 드래그하여 이동")
-            .accessibilityLabel(isPinned ? "독립창 고정 해제" : "독립창으로 고정")
+            .help(isPinned ? "메뉴바로 돌아가기" : "독립창으로 열기 · 헤더를 드래그하여 이동")
+            .accessibilityLabel(isPinned ? "메뉴바로 돌아가기" : "독립창으로 열기")
             Button {
                 viewModel.retry()
             } label: {
@@ -79,7 +293,7 @@ struct UsagePanelView: View {
             }
             .buttonStyle(.plain)
             .disabled(viewModel.isScanning || viewModel.isPollingQuota)
-            .help("계정 잔여율 조회 및 로컬 사용 기록 새로고침 · 자동 조회는 30분 간격입니다")
+            .help("계정 잔여율 및 로컬 사용 기록 새로고침")
             .accessibilityLabel("사용 기록 새로고침")
             Button {
                 viewModel.showsSettings = true
@@ -96,8 +310,8 @@ struct UsagePanelView: View {
         .padding(.vertical, 13)
         .overlay {
             if isPinned {
-                // 16pt trailing padding + three 28pt buttons + two 8pt gaps.
-                WindowDragRegion(trailingExclusion: 116)
+                // 16pt trailing padding + four 28pt buttons + three 8pt gaps.
+                WindowDragRegion(trailingExclusion: 152)
                     .help("드래그하여 창 이동")
                     .accessibilityHidden(true)
             }
@@ -205,19 +419,31 @@ struct UsagePanelView: View {
 }
 
 private struct AccountCreditsView: View {
-    let credits: AccountCreditStatus
+    let balance: Decimal
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("계정 크레딧").font(.subheadline.weight(.semibold))
-            if let balance = credits.balance {
-                DetailRow(title: "잔액", value: "\(UsageFormatters.creditBalance(balance)) 크레딧")
-            }
-            if let count = credits.availableResetCount {
-                DetailRow(title: "사용 가능한 리셋권", value: "\(count)개")
-                if let expiry = credits.nearestResetExpiry {
-                    DetailRow(title: "가장 가까운 만료일", value: UsageFormatters.absoluteReset(expiry))
+            DetailRow(title: "잔액", value: "\(UsageFormatters.creditBalance(balance)) 크레딧")
+        }
+        .padding(16)
+    }
+}
+
+private struct ResetCreditsView: View {
+    let count: Int
+    let expiry: Date?
+    let now: Date
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("사용량 리셋권").font(.subheadline.weight(.semibold))
+            DetailRow(title: "사용 가능", value: "\(count)개")
+            if count > 0 {
+                if let expiry, expiry.timeIntervalSince1970.isFinite {
+                    DetailRow(title: "가장 가까운 만료일", value: UsageFormatters.absoluteReset(expiry, now: now))
                 }
+                DetailRow(title: "만료까지", value: UsagePresentation.resetExpiryRemainingText(expiry, now: now))
             }
         }
         .padding(16)
@@ -226,6 +452,7 @@ private struct AccountCreditsView: View {
 
 private struct QuotaHistoryView: View {
     let history: QuotaHistory
+    @State private var hoverX: CGFloat?
     private let yellow = Color(red: 211 / 255, green: 166 / 255, blue: 42 / 255)
 
     var body: some View {
@@ -269,6 +496,29 @@ private struct QuotaHistoryView: View {
                     }
                 }
             }
+            .chartOverlay { proxy in
+                GeometryReader { geometry in
+                    let plot = geometry[proxy.plotAreaFrame]
+                    Rectangle()
+                        .fill(.clear)
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            if case .active(let location) = phase, plot.contains(location) {
+                                hoverX = location.x - plot.minX
+                            } else {
+                                hoverX = nil
+                            }
+                        }
+                    if let hoverX, plot.width > 0,
+                       let date = proxy.value(atX: hoverX, as: Date.self),
+                       let point = history.point(near: date, tolerance: history.end.timeIntervalSince(history.start) * 2 / plot.width),
+                       let x = proxy.position(forX: point.date),
+                       let y = proxy.position(forY: point.remaining) {
+                        hoverIndicator(point, x: x, y: y, plot: plot)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
             .frame(height: 112)
             .overlay {
                 if history.points.isEmpty {
@@ -283,37 +533,109 @@ private struct QuotaHistoryView: View {
         }
         .padding(16)
     }
+
+    private func hoverIndicator(_ point: QuotaHistory.Point, x: CGFloat, y: CGFloat, plot: CGRect) -> some View {
+        let centerX = plot.minX + x
+        return ZStack {
+            Rectangle()
+                .fill(Color.secondary.opacity(0.5))
+                .frame(width: 1, height: plot.height)
+                .position(x: centerX, y: plot.midY)
+            Circle()
+                .fill(yellow)
+                .overlay(Circle().stroke(Color.primary, lineWidth: 1))
+                .frame(width: 7, height: 7)
+                .position(x: centerX, y: plot.minY + y)
+            HStack(spacing: 6) {
+                Text(point.date, format: .dateTime.month(.twoDigits).day(.twoDigits).hour().minute())
+                Text("\(Int(point.remaining.rounded()))%").bold()
+            }
+            .font(.caption.monospacedDigit())
+            .lineLimit(1)
+            .frame(width: 144, height: 24)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+            .shadow(color: .black.opacity(0.15), radius: 2)
+            .position(x: min(max(centerX, plot.minX + 72), plot.maxX - 72),
+                      y: y < plot.height / 2 ? plot.maxY - 14 : plot.minY + 14)
+        }
+    }
 }
 
 private struct QuotaBucketView: View {
-    let bucket: UsageBucket
+    let windowMinutes: Int
+    private var title: String { UsageFormatters.bucketTitle(minutes: windowMinutes) }
+    let remaining: Int?
+    let resetsAt: Date
     let now: Date
+
+    init(windowMinutes: Int, remaining: Int?, resetsAt: Date, now: Date) {
+        self.windowMinutes = windowMinutes
+        self.remaining = remaining
+        self.resetsAt = resetsAt
+        self.now = now
+    }
+
+    init(bucket: UsageBucket, now: Date) {
+        self.init(windowMinutes: bucket.epoch.key.windowMinutes,
+            remaining: bucket.remainingPercent, resetsAt: bucket.epoch.key.resetsAt, now: now)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(UsageFormatters.bucketTitle(minutes: bucket.epoch.key.windowMinutes))
+            Text(title)
                 .font(.subheadline.weight(.semibold))
-            HStack {
-                Text("남음")
-                Spacer()
-                if let remaining = bucket.remainingPercent {
+            if let remaining {
+                let time = UsagePresentation.remainingTime(until: resetsAt, windowMinutes: windowMinutes, now: now)
+                let warning = UsagePresentation.quotaWarning(remaining: remaining, timePercent: time.percent)
+                let color = progressColor(warning)
+                HStack {
+                    Text("남음")
+                    Spacer()
+                    if warning == .danger {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(color)
+                            .accessibilityLabel("잔여량 경고")
+                    }
                     Text("\(remaining)%")
                         .font(.title3.weight(.semibold))
                         .monospacedDigit()
-                        .foregroundStyle(progressColor(remaining))
-                } else {
+                        .foregroundStyle(color)
+                }
+                ProgressView(value: Double(remaining), total: 100)
+                    .tint(color)
+                    .overlay {
+                        GeometryReader { geometry in
+                            let x = geometry.size.width * CGFloat(time.percent) / 100
+                            let midY = geometry.size.height / 2
+                            Capsule()
+                                .fill(Color.primary)
+                                .frame(width: 1.5, height: 15)
+                                .position(x: x, y: midY - 2)
+                            Circle()
+                                .fill(.red)
+                                .frame(width: 7, height: 7)
+                                .position(x: x, y: midY - 9)
+                            Text("시간")
+                                .font(.system(size: 10, weight: .medium))
+                                .fixedSize()
+                                .position(x: x, y: midY - 20)
+                        }
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    }
+                    .padding(.top, 12)
+                    .help("빨간 핀은 남은 시간 비율을 나타냅니다. 막대가 핀에 못 미치면 지금까지의 평균 속도로는 초기화 전에 한도가 소진될 수 있습니다.")
+                    .accessibilityLabel(title)
+                    .accessibilityValue("사용량 \(remaining)퍼센트 남음, 시간 \(time.percent)퍼센트 남음")
+                DetailRow(title: "초기화", value: UsageFormatters.absoluteReset(resetsAt))
+                DetailRow(title: "남은 시간", value: time.text)
+            } else {
+                HStack {
+                    Text("남음")
+                    Spacer()
                     Text("확인 중")
                         .font(.subheadline.weight(.semibold))
                 }
-            }
-            if let remaining = bucket.remainingPercent {
-                ProgressView(value: Double(remaining), total: 100)
-                    .tint(progressColor(remaining))
-                    .accessibilityLabel(UsageFormatters.bucketTitle(minutes: bucket.epoch.key.windowMinutes))
-                    .accessibilityValue("\(remaining)퍼센트 남음")
-                DetailRow(title: "초기화", value: UsageFormatters.absoluteReset(bucket.epoch.key.resetsAt))
-                DetailRow(title: "남은 시간", value: UsageFormatters.remainingTime(until: bucket.epoch.key.resetsAt, now: now))
-            } else {
                 Text("초기화 후 새 데이터 대기 중")
                     .font(.caption)
                     .foregroundStyle(Color.primary.opacity(0.85))
@@ -322,10 +644,12 @@ private struct QuotaBucketView: View {
         .padding(16)
     }
 
-    private func progressColor(_ remaining: Int) -> Color {
-        if remaining <= 10 { return .red }
-        if remaining <= 20 { return .orange }
-        return Color(red: 211 / 255, green: 166 / 255, blue: 42 / 255)
+    private func progressColor(_ warning: UsagePresentation.QuotaWarning) -> Color {
+        switch warning {
+        case .normal: Color(red: 211 / 255, green: 166 / 255, blue: 42 / 255)
+        case .caution: .orange
+        case .danger: .red
+        }
     }
 }
 
@@ -343,21 +667,22 @@ private struct TokenUsageView: View {
                     .foregroundStyle(Color.primary.opacity(0.85))
             }
             DetailRow(title: "오늘", value: UsageFormatters.tokensWithCost(snapshot.todayTokens, cost: snapshot.todayCost))
-            DetailRow(title: "이번 주", value: UsageFormatters.tokensWithCost(snapshot.weekTokens, cost: snapshot.weekCost))
+            DetailRow(title: "최근 7일", value: UsageFormatters.tokensWithCost(snapshot.weekTokens, cost: snapshot.weekCost))
+                .help("현재 시각부터 과거 168시간 동안 이 Mac에서 관측한 토큰과 API 환산액입니다. 주간 한도의 초기화 구간과는 별개입니다.")
             Text("API Standard 환산 · 실제 청구액 아님")
                 .font(.system(size: 10))
                 .foregroundStyle(Color.primary.opacity(0.85))
                 .help("이 Mac의 토큰을 2026-09-30 API Standard 단가로 환산합니다. 캐시·긴 입력 할증 반영, 속도·지역·도구 요금 제외. 모델 정보는 로컬 turn_context 기준입니다.")
             if let cost = snapshot.weekCost, cost.unpricedTokens > 0 {
-                Text("이번 주 \(UsageFormatters.tokenCount(cost.unpricedTokens)) 토큰 미산정")
+                Text("최근 7일 \(UsageFormatters.tokenCount(cost.unpricedTokens)) 토큰 미산정")
                     .font(.system(size: 10))
                     .foregroundStyle(Color.primary.opacity(0.85))
                     .help("모델·단가·요청별 입력량을 확인할 수 없거나 수량이 불일치한 기록은 금액에서 제외합니다. 0달러 사용으로 처리하지 않습니다.")
             }
             DetailRow(title: "오늘 1%당", value: UsageFormatters.tokensPerPercent(snapshot.todayTokensPerPercent))
                 .help("오늘 중 현재 요금제·초기화 구간에서 관측한 토큰 증가량 ÷ 사용률 증가분. 전체 일간 합계와 계산 구간이 다를 수 있습니다.")
-            DetailRow(title: "이번 주 1%당", value: UsageFormatters.tokensPerPercent(snapshot.weekTokensPerPercent))
-                .help("이번 주 중 현재 요금제·초기화 구간의 관측분만 계산합니다. 요금제 변경·초기화 이전 기록은 제외합니다.")
+            DetailRow(title: "최근 7일 1%당", value: UsageFormatters.tokensPerPercent(snapshot.weekTokensPerPercent))
+                .help("최근 7일 중 현재 요금제·초기화 구간의 관측분만 계산합니다. 요금제 변경·초기화 이전 기록은 제외합니다.")
         }
         .padding(16)
     }
